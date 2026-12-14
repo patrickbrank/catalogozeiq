@@ -59,6 +59,9 @@ import {
   ArrowDownAZ,
   Briefcase,
   Send,
+  FileDown,
+  ClipboardList,
+  Share2,
 } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
 import { Product, Category, Order, OrderStatus, QuoteItem, BannerItem, StoreSettings } from '@/types';
@@ -75,6 +78,12 @@ import { PanelFooter } from '@/components/PanelFooter';
 import { PanelLoadingScreen } from '@/components/PanelLoadingScreen';
 import { compressImageForUpload } from '@/lib/utils/client-image-compress';
 import { getProductCoverThumbUrl, getThumbImageUrl } from '@/lib/utils/images';
+import {
+  formatOrderWhatsAppMessage,
+  isValidWhatsAppNumber,
+  sanitizeWhatsAppNumber,
+} from '@/lib/services/order-notification';
+import { canSharePdfFiles, exportOrderToPdf, shareOrderPdf } from '@/lib/utils/order-pdf';
 
 const ITEMS_PER_PAGE = 25;
 
@@ -236,6 +245,8 @@ export default function AdminDashboardPage() {
   const [isCampaignModalOpen, setIsCampaignModalOpen] = useState(false);
 
   const [selectedOrderDetails, setSelectedOrderDetails] = useState<Order | null>(null);
+  const [exportingPdfKey, setExportingPdfKey] = useState<string | null>(null);
+  const [supportsNativePdfShare, setSupportsNativePdfShare] = useState(false);
   const [trackingModalOrder, setTrackingModalOrder] = useState<Order | null>(null);
   const [newTrackingCode, setNewTrackingCode] = useState('');
   const [newTrackingUrl, setNewTrackingUrl] = useState('');
@@ -469,6 +480,7 @@ export default function AdminDashboardPage() {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem('zeiq_admin_avatar');
       if (saved) setAdminAvatarId(saved);
+      setSupportsNativePdfShare(canSharePdfFiles());
     }
 
     const handleOutsideClick = (e: MouseEvent) => {
@@ -859,9 +871,140 @@ export default function AdminDashboardPage() {
   // ==========================================
   // OPERAÇÕES DE PEDIDOS
   // ==========================================
+  const buildOrderWhatsAppPayload = (
+    order: Order,
+    preferredTarget: 'auto' | 'reseller' | 'buyer' = 'auto'
+  ): { url: string | null; targetLabel: string; targetType: 'reseller' | 'buyer' | 'store' | 'none' } => {
+    const resellerObj =
+      order.reseller_name || order.reseller_whatsapp || order.reseller_email
+        ? {
+            id: order.reseller_id || order.representative_id || '',
+            name: order.reseller_name || order.representative_name || 'Representante Comercial',
+            email: order.reseller_email || '',
+            whatsapp: order.reseller_whatsapp || '',
+            status: 'ativo' as const,
+            notification_preference: 'both' as const,
+          }
+        : null;
+
+    const messageText = formatOrderWhatsAppMessage(order, resellerObj, order.customer_profile);
+    const encodedMsg = encodeURIComponent(messageText);
+
+    const resellerWa = isValidWhatsAppNumber(order.reseller_whatsapp)
+      ? sanitizeWhatsAppNumber(order.reseller_whatsapp)
+      : '';
+    const buyerWa = isValidWhatsAppNumber(order.buyer_phone || order.customer_profile?.phone)
+      ? sanitizeWhatsAppNumber(order.buyer_phone || order.customer_profile?.phone)
+      : '';
+    const storeWa = isValidWhatsAppNumber(settings.whatsappNumber)
+      ? sanitizeWhatsAppNumber(settings.whatsappNumber)
+      : '';
+
+    if (preferredTarget === 'reseller') {
+      if (resellerWa) {
+        return {
+          url: `https://wa.me/${resellerWa}?text=${encodedMsg}`,
+          targetLabel: order.reseller_name || 'Representante',
+          targetType: 'reseller',
+        };
+      }
+      if (order.whatsapp_share_url) {
+        return {
+          url: order.whatsapp_share_url,
+          targetLabel: order.reseller_name || 'Representante',
+          targetType: 'reseller',
+        };
+      }
+      return { url: null, targetLabel: 'Sem WhatsApp', targetType: 'none' };
+    }
+
+    if (preferredTarget === 'buyer') {
+      if (buyerWa) {
+        return {
+          url: `https://wa.me/${buyerWa}?text=${encodedMsg}`,
+          targetLabel: order.buyer_company || order.buyer_name || 'Lojista',
+          targetType: 'buyer',
+        };
+      }
+      return { url: null, targetLabel: 'Sem WhatsApp', targetType: 'none' };
+    }
+
+    // Modo automático: Representante -> Lojista -> WhatsApp da Loja
+    if (resellerWa) {
+      return {
+        url: `https://wa.me/${resellerWa}?text=${encodedMsg}`,
+        targetLabel: order.reseller_name || 'Representante',
+        targetType: 'reseller',
+      };
+    }
+    if (order.whatsapp_share_url) {
+      return {
+        url: order.whatsapp_share_url,
+        targetLabel: order.reseller_name || 'Representante',
+        targetType: 'reseller',
+      };
+    }
+    if (buyerWa) {
+      return {
+        url: `https://wa.me/${buyerWa}?text=${encodedMsg}`,
+        targetLabel: order.buyer_company || order.buyer_name || 'Lojista',
+        targetType: 'buyer',
+      };
+    }
+    if (storeWa) {
+      return {
+        url: `https://wa.me/${storeWa}?text=${encodedMsg}`,
+        targetLabel: 'WhatsApp Comercial Zeiq',
+        targetType: 'store',
+      };
+    }
+
+    return { url: null, targetLabel: 'Sem WhatsApp', targetType: 'none' };
+  };
+
+  const handleExportOrderPdf = async (order: Order, includePrices = true) => {
+    const key = `${order.id}-${includePrices ? 'full' : 'pick'}`;
+    setExportingPdfKey(key);
+    try {
+      const { fileName } = await exportOrderToPdf(order, {
+        includePrices,
+        siteName: settings.siteName || 'Zeiq Sports — Catálogo de Revenda',
+      });
+      showToast(`PDF "${fileName}" baixado com sucesso!`);
+    } catch (err: any) {
+      console.error('Erro ao gerar PDF do pedido:', err);
+      alert(`Não foi possível gerar o PDF do pedido: ${err?.message || 'Erro inesperado'}`);
+    } finally {
+      setExportingPdfKey(null);
+    }
+  };
+
+  const handleShareOrderPdf = async (order: Order, includePrices = true) => {
+    setExportingPdfKey(`${order.id}-share`);
+    try {
+      const result = await shareOrderPdf(order, {
+        includePrices,
+        siteName: settings.siteName || 'Zeiq Sports — Catálogo de Revenda',
+      });
+      if (result.shared) {
+        showToast(`PDF "${result.fileName}" compartilhado!`);
+      } else if (!result.cancelled) {
+        showToast(`PDF "${result.fileName}" baixado! Basta anexá-lo na conversa do WhatsApp.`);
+      }
+    } catch (err: any) {
+      console.error('Erro ao compartilhar PDF:', err);
+      alert(`Não foi possível compartilhar o PDF: ${err?.message || 'Erro inesperado'}`);
+    } finally {
+      setExportingPdfKey(null);
+    }
+  };
+
   const handleUpdateOrderStatus = async (orderId: string, newStatus: OrderStatus) => {
     setOrders((prev) =>
       prev.map((o) => (o.id === orderId ? { ...o, status: newStatus } : o))
+    );
+    setSelectedOrderDetails((prev) =>
+      prev && prev.id === orderId ? { ...prev, status: newStatus } : prev
     );
 
     const statusLabel =
@@ -877,6 +1020,9 @@ export default function AdminDashboardPage() {
       if (data.success) {
         if (data.order) {
           setOrders((prev) => prev.map((o) => (o.id === orderId ? data.order : o)));
+          setSelectedOrderDetails((prev) =>
+            prev && prev.id === orderId ? data.order : prev
+          );
         }
         if (data.stockAction === 'deducted' || data.stockAction === 'refunded') {
           fetchDashboardData();
@@ -909,12 +1055,16 @@ export default function AdminDashboardPage() {
 
       const data = await res.json();
       if (data.success) {
+        const updated = data.order || {
+          ...trackingModalOrder,
+          tracking_code: newTrackingCode,
+          tracking_url: newTrackingUrl,
+        };
         setOrders((prev) =>
-          prev.map((o) =>
-            o.id === trackingModalOrder.id
-              ? { ...o, tracking_code: newTrackingCode, tracking_url: newTrackingUrl }
-              : o
-          )
+          prev.map((o) => (o.id === trackingModalOrder.id ? updated : o))
+        );
+        setSelectedOrderDetails((prev) =>
+          prev && prev.id === trackingModalOrder.id ? updated : prev
         );
         showToast('Código de rastreio atualizado!');
         setTrackingModalOrder(null);
@@ -3455,6 +3605,8 @@ export default function AdminDashboardPage() {
                     ) : (
                       filteredOrders.map((order) => {
                         const cleanPhone = (order.buyer_phone || '').replace(/\D/g, '');
+                        const waInfo = buildOrderWhatsAppPayload(order, 'auto');
+                        const isPdfLoading = exportingPdfKey === `${order.id}-full`;
                         return (
                           <tr key={order.id} className="hover:bg-slate-50/80 transition-colors">
                             <td className="py-3.5 px-4 font-mono">
@@ -3519,16 +3671,43 @@ export default function AdminDashboardPage() {
 
                             <td className="py-3.5 px-4 text-right">
                               <div className="flex items-center justify-end gap-1.5">
-                                {order.whatsapp_share_url && (
+                                <button
+                                  type="button"
+                                  disabled={isPdfLoading}
+                                  onClick={() => handleExportOrderPdf(order, true)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-orange-50 hover:bg-orange-100 text-orange-700 rounded-lg text-xs font-bold border border-orange-200 transition-colors cursor-pointer disabled:opacity-50"
+                                  title="Exportar pedido em PDF"
+                                >
+                                  {isPdfLoading ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <FileDown className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>PDF</span>
+                                </button>
+
+                                {waInfo.url ? (
                                   <a
-                                    href={order.whatsapp_share_url}
+                                    href={waInfo.url}
                                     target="_blank"
                                     rel="noopener noreferrer"
-                                    className="p-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 rounded-lg text-xs font-semibold border border-emerald-200 transition-colors"
-                                    title="Notificação WhatsApp do Revendedor"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 rounded-lg text-xs font-bold border border-emerald-200 transition-colors"
+                                    title={`Enviar resumo do pedido via WhatsApp (${waInfo.targetLabel})`}
                                   >
-                                    <Send className="w-4 h-4 text-emerald-600" />
+                                    <Send className="w-3.5 h-3.5 text-emerald-600" />
+                                    <span>WhatsApp</span>
                                   </a>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      showToast('Nenhum WhatsApp válido cadastrado para este pedido.')
+                                    }
+                                    className="inline-flex items-center gap-1 px-2 py-1.5 bg-slate-50 text-slate-400 rounded-lg text-xs font-semibold border border-slate-200 cursor-not-allowed"
+                                    title="Sem número de WhatsApp cadastrado"
+                                  >
+                                    <Send className="w-3.5 h-3.5" />
+                                  </button>
                                 )}
 
                                 <button
@@ -3538,7 +3717,7 @@ export default function AdminDashboardPage() {
                                     setNewTrackingCode(order.tracking_code || '');
                                     setNewTrackingUrl(order.tracking_url || '');
                                   }}
-                                  className="p-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition-colors"
+                                  className="p-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
                                   title="Cadastrar / Editar Rastreamento"
                                 >
                                   <Truck className="w-4 h-4" />
@@ -3547,7 +3726,7 @@ export default function AdminDashboardPage() {
                                 <button
                                   type="button"
                                   onClick={() => setSelectedOrderDetails(order)}
-                                  className="px-2.5 py-1.5 bg-zeiq-black hover:bg-zeiq-charcoal text-white rounded-lg text-xs font-bold transition-all"
+                                  className="px-2.5 py-1.5 bg-zeiq-black hover:bg-zeiq-charcoal text-white rounded-lg text-xs font-bold transition-all cursor-pointer"
                                 >
                                   Ver Grade
                                 </button>
@@ -3570,6 +3749,8 @@ export default function AdminDashboardPage() {
                 ) : (
                   filteredOrders.map((order) => {
                     const cleanPhone = (order.buyer_phone || '').replace(/\D/g, '');
+                    const waInfo = buildOrderWhatsAppPayload(order, 'auto');
+                    const isPdfLoading = exportingPdfKey === `${order.id}-full`;
 
                     return (
                       <div key={order.id} className="p-3.5 space-y-3">
@@ -3596,6 +3777,12 @@ export default function AdminDashboardPage() {
                           {order.buyer_company && (
                             <span className="text-xs text-slate-500 block">Resp: {order.buyer_name}</span>
                           )}
+                          {(order.reseller_name || order.representative_name) && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-sky-800 bg-sky-50 border border-sky-200/80 px-2 py-0.5 rounded-md mt-1">
+                              <Briefcase className="w-3 h-3 text-sky-500 shrink-0" />
+                              <span>Revendedor: {order.reseller_name || order.representative_name}</span>
+                            </span>
+                          )}
                         </div>
 
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
@@ -3606,7 +3793,8 @@ export default function AdminDashboardPage() {
                               )}`}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 rounded-xl text-xs font-bold border border-emerald-200 transition-colors"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-50 hover:bg-slate-100 text-slate-700 rounded-xl text-xs font-bold border border-slate-200 transition-colors"
+                              title="Conversar com o lojista"
                             >
                               <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
                               <span>{order.buyer_phone}</span>
@@ -3615,7 +3803,35 @@ export default function AdminDashboardPage() {
                             <span className="text-slate-400 italic text-xs">Sem telefone</span>
                           )}
 
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isPdfLoading}
+                              onClick={() => handleExportOrderPdf(order, true)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-orange-50 hover:bg-orange-100 text-orange-700 rounded-xl font-bold border border-orange-200 transition-colors cursor-pointer disabled:opacity-50"
+                              title="Exportar Pedido em PDF"
+                            >
+                              {isPdfLoading ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <FileDown className="w-3.5 h-3.5" />
+                              )}
+                              <span>PDF</span>
+                            </button>
+
+                            {waInfo.url && (
+                              <a
+                                href={waInfo.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 rounded-xl font-bold border border-emerald-200 transition-colors"
+                                title={`Enviar pedido no WhatsApp (${waInfo.targetLabel})`}
+                              >
+                                <Send className="w-3.5 h-3.5 text-emerald-600" />
+                                <span>WhatsApp</span>
+                              </a>
+                            )}
+
                             <button
                               type="button"
                               onClick={() => {
@@ -5392,84 +5608,350 @@ export default function AdminDashboardPage() {
       {/* ======================================================== */}
       {/* MODAL 2: DETALHES & GRADE DO PEDIDO                     */}
       {/* ======================================================== */}
-      {selectedOrderDetails && (
-        <div className="fixed inset-0 z-50 overflow-y-auto bg-zeiq-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-2xl w-full p-6 shadow-2xl relative border border-slate-200 overflow-hidden">
-            <button
-              onClick={() => setSelectedOrderDetails(null)}
-              className="absolute right-4 top-4 p-2 text-slate-400 hover:text-zeiq-black"
-            >
-              <X className="w-5 h-5" />
-            </button>
+      {selectedOrderDetails && (() => {
+        const ord = selectedOrderDetails;
+        const statusOpt =
+          ORDER_STATUS_CONFIG.find((s) => s.key === ord.status) || ORDER_STATUS_CONFIG[0];
+        const profile = ord.customer_profile;
+        const addressText = [
+          profile?.address,
+          profile?.city,
+          profile?.state,
+          profile?.cep ? `CEP ${profile.cep}` : null,
+        ]
+          .filter(Boolean)
+          .join(' - ');
+        const totalOrderVal = (ord.items || []).reduce(
+          (acc, it) => acc + (Number(it.price) || 0) * (Number(it.quantity) || 1),
+          0
+        );
+        const waRep = buildOrderWhatsAppPayload(ord, 'reseller');
+        const waBuyer = buildOrderWhatsAppPayload(ord, 'buyer');
+        const waAuto = buildOrderWhatsAppPayload(ord, 'auto');
+        const isFullPdfLoading = exportingPdfKey === `${ord.id}-full`;
+        const isPickPdfLoading = exportingPdfKey === `${ord.id}-pick`;
+        const isSharePdfLoading = exportingPdfKey === `${ord.id}-share`;
 
-            <div className="border-b border-slate-200 pb-4 mb-4">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-mono font-bold text-zeiq-black">
-                  Pedido #{selectedOrderDetails.order_number}
-                </span>
-                {selectedOrderDetails.created_at && (
-                  <span className="text-xs font-mono text-slate-400">
-                    ({formatOrderDateTime(selectedOrderDetails.created_at)})
-                  </span>
+        return (
+          <div className="fixed inset-0 z-50 overflow-y-auto bg-zeiq-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <div className="bg-white rounded-t-3xl sm:rounded-2xl max-w-2xl w-full max-h-[92dvh] sm:max-h-[88vh] shadow-2xl relative border border-slate-200 overflow-hidden flex flex-col">
+              {/* Cabeçalho fixo */}
+              <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3 shrink-0 bg-white">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-mono font-bold text-zeiq-black">
+                      Pedido #{ord.order_number}
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold border ${statusOpt.badgeBg} ${statusOpt.badgeText} ${statusOpt.badgeBorder}`}
+                    >
+                      <span className={`w-1.5 h-1.5 rounded-full ${statusOpt.dotColor}`} />
+                      {statusOpt.label}
+                    </span>
+                    {ord.created_at && (
+                      <span className="text-xs font-mono text-slate-400">
+                        ({formatOrderDateTime(ord.created_at)})
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Lojista: <strong>{ord.buyer_company || ord.buyer_name}</strong> • Total de peças:{' '}
+                    <strong>{ord.total_pieces} un.</strong>
+                    {totalOrderVal > 0 && (
+                      <>
+                        {' '}
+                        • Total:{' '}
+                        <strong className="text-zeiq-orange">
+                          R${' '}
+                          {totalOrderVal.toLocaleString('pt-BR', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}
+                        </strong>
+                      </>
+                    )}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedOrderDetails(null)}
+                  className="p-2 text-slate-400 hover:text-zeiq-black rounded-lg hover:bg-slate-100 transition-colors shrink-0 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Corpo rolável */}
+              <div className="p-5 space-y-4 overflow-y-auto flex-1">
+                {/* Resumo Cadastral e Atendimento */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 text-xs">
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                      Dados do Lojista
+                    </span>
+                    <div className="text-slate-700">
+                      <strong>Responsável:</strong> {ord.buyer_name}
+                    </div>
+                    {profile?.cnpj_cpf && (
+                      <div className="text-slate-600">
+                        <strong>CNPJ/CPF:</strong> {profile.cnpj_cpf}
+                      </div>
+                    )}
+                    <div className="text-slate-600">
+                      <strong>Telefone:</strong> {ord.buyer_phone || profile?.phone || 'Não informado'}
+                    </div>
+                    {ord.buyer_email && (
+                      <div className="text-slate-600 truncate">
+                        <strong>E-mail:</strong> {ord.buyer_email}
+                      </div>
+                    )}
+                    {addressText && (
+                      <div className="text-slate-600">
+                        <strong>Endereço:</strong> {addressText}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-1 sm:border-l sm:border-slate-200 sm:pl-3">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                      Atendimento & Logística
+                    </span>
+                    <div className="text-slate-700">
+                      <strong>Representante:</strong>{' '}
+                      {ord.reseller_name || ord.representative_name || 'Atendimento Direto Zeiq'}
+                    </div>
+                    {ord.reseller_whatsapp && (
+                      <div className="text-slate-600">
+                        <strong>WhatsApp Rep.:</strong> {formatPhoneBR(ord.reseller_whatsapp)}
+                      </div>
+                    )}
+                    {ord.tracking_code && (
+                      <div className="text-purple-800 font-mono font-semibold bg-purple-50 border border-purple-200/80 rounded-lg px-2 py-1 mt-1 inline-block">
+                        Rastreio: {ord.tracking_code}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Lista de Itens */}
+                <div className="space-y-2.5">
+                  {ord.items?.map((it: QuoteItem, idx: number) => {
+                    const qty = Number(it.quantity) || 1;
+                    const unitPrice =
+                      it.price != null && Number(it.price) > 0 ? Number(it.price) : null;
+                    const subtotal = unitPrice ? unitPrice * qty : null;
+
+                    return (
+                      <div
+                        key={idx}
+                        className="p-3 bg-slate-50 rounded-xl border border-slate-200 flex items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-10 h-10 rounded-lg bg-white border border-slate-200 overflow-hidden flex items-center justify-center shrink-0">
+                            {it.coverImage ? (
+                              <img
+                                src={getThumbImageUrl(it.coverImage)}
+                                alt=""
+                                loading="lazy"
+                                onError={(e) => {
+                                  e.currentTarget.onerror = null;
+                                  e.currentTarget.src = '/placeholder-product.svg';
+                                }}
+                                className="w-full h-full object-cover object-top"
+                              />
+                            ) : (
+                              <Package className="w-4 h-4 text-slate-400" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <strong className="text-zeiq-black block truncate">
+                              {it.productName}
+                            </strong>
+                            {it.sku && (
+                              <span className="font-mono text-xs text-slate-500">
+                                SKU: {it.sku}
+                              </span>
+                            )}
+                            {it.sizeBreakdown && Object.keys(it.sizeBreakdown).length > 0 && (
+                              <div className="flex flex-wrap gap-1 mt-1">
+                                {Object.entries(it.sizeBreakdown).map(([sz, q]) => {
+                                  const vSku = it.sku_by_size?.[sz];
+                                  return (
+                                    <span
+                                      key={sz}
+                                      className="px-1.5 py-0.2 bg-white border border-slate-200 rounded font-bold text-xs"
+                                      title={vSku ? `SKU variação: ${vSku}` : undefined}
+                                    >
+                                      {sz}: {q}
+                                      {vSku ? ` (${vSku})` : ''}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
+                            {!it.sizeBreakdown && it.selectedSize && (
+                              <div className="text-xs text-slate-600 font-semibold mt-0.5">
+                                Tam: {it.selectedSize}
+                              </div>
+                            )}
+                            {it.notes && (
+                              <div className="text-[11px] text-slate-500 mt-1 italic">
+                                Obs.: {it.notes}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <strong className="text-sm font-bold text-zeiq-black block">
+                            {qty} un.
+                          </strong>
+                          {subtotal != null && (
+                            <span className="text-xs font-bold text-zeiq-orange block">
+                              R${' '}
+                              {subtotal.toLocaleString('pt-BR', {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}
+                            </span>
+                          )}
+                          {unitPrice != null && (
+                            <span className="text-[10px] text-slate-400 block">
+                              R${' '}
+                              {unitPrice.toLocaleString('pt-BR', {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}{' '}
+                              / un.
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Observações */}
+                {(ord.customer_notes || ord.commercial_notes) && (
+                  <div className="space-y-2">
+                    {ord.customer_notes && (
+                      <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200/80 text-xs text-amber-950">
+                        <strong className="block text-[10px] uppercase tracking-wider text-amber-700 mb-0.5">
+                          Observações do Cliente
+                        </strong>
+                        {ord.customer_notes}
+                      </div>
+                    )}
+                    {ord.commercial_notes && (
+                      <div className="p-3 rounded-xl bg-slate-100 border border-slate-200 text-xs text-slate-800">
+                        <strong className="block text-[10px] uppercase tracking-wider text-slate-500 mb-0.5">
+                          Anotações Comerciais
+                        </strong>
+                        {ord.commercial_notes}
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Lojista: <strong>{selectedOrderDetails.buyer_company || selectedOrderDetails.buyer_name}</strong> • Total de peças: <strong>{selectedOrderDetails.total_pieces} un.</strong>
-              </p>
-            </div>
 
-            <div className="space-y-3 max-h-[60vh] overflow-y-auto pr-1">
-              {selectedOrderDetails.items?.map((it: QuoteItem, idx: number) => (
-                <div key={idx} className="p-3 bg-slate-50 rounded-xl border border-slate-200 flex items-center justify-between gap-3 text-xs">
-                  <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-lg bg-white border border-slate-200 overflow-hidden flex items-center justify-center shrink-0">
-                      {it.coverImage ? (
-                        <img
-                          src={getThumbImageUrl(it.coverImage)}
-                          alt=""
-                          loading="lazy"
-                          onError={(e) => {
-                            e.currentTarget.onerror = null;
-                            e.currentTarget.src = '/placeholder-product.svg';
-                          }}
-                          className="w-full h-full object-cover object-top"
-                        />
+              {/* Rodapé fixo com ações de PDF e WhatsApp */}
+              <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50/90 flex flex-wrap items-center justify-between gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isFullPdfLoading}
+                    onClick={() => handleExportOrderPdf(ord, true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-zeiq-orange hover:bg-orange-600 text-white rounded-xl text-xs font-bold transition-colors shadow-xs cursor-pointer disabled:opacity-50"
+                  >
+                    {isFullPdfLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FileDown className="w-3.5 h-3.5" />
+                    )}
+                    <span>Exportar PDF</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isPickPdfLoading}
+                    onClick={() => handleExportOrderPdf(ord, false)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                    title="Exportar PDF sem valores financeiros para separação no estoque"
+                  >
+                    {isPickPdfLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <ClipboardList className="w-3.5 h-3.5" />
+                    )}
+                    <span>Romaneio</span>
+                  </button>
+
+                  {supportsNativePdfShare && (
+                    <button
+                      type="button"
+                      disabled={isSharePdfLoading}
+                      onClick={() => handleShareOrderPdf(ord, true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                      title="Compartilhar arquivo PDF (ex.: WhatsApp no celular)"
+                    >
+                      {isSharePdfLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
                       ) : (
-                        <Package className="w-4 h-4 text-slate-400" />
+                        <Share2 className="w-3.5 h-3.5 text-zeiq-orange" />
                       )}
-                    </div>
-                    <div>
-                      <strong className="text-zeiq-black block">{it.productName}</strong>
-                      {it.sku && <span className="font-mono text-xs text-slate-500">SKU: {it.sku}</span>}
-                      {it.sizeBreakdown && (
-                        <div className="flex flex-wrap gap-1 mt-1">
-                          {Object.entries(it.sizeBreakdown).map(([sz, qty]) => (
-                            <span key={sz} className="px-1.5 py-0.2 bg-white border border-slate-200 rounded font-bold text-xs">
-                              {sz}: {qty}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                  <strong className="text-sm font-bold text-zeiq-black shrink-0">
-                    {it.quantity} un.
-                  </strong>
-                </div>
-              ))}
-            </div>
+                      <span>Enviar PDF</span>
+                    </button>
+                  )}
 
-            <div className="mt-5 pt-4 border-t border-slate-200 flex items-center justify-end">
-              <button
-                onClick={() => setSelectedOrderDetails(null)}
-                className="px-4 py-2 bg-zeiq-black hover:bg-zeiq-charcoal text-white rounded-xl text-xs font-bold"
-              >
-                Fechar Detalhes
-              </button>
+                  {waRep.url && waBuyer.url ? (
+                    <>
+                      <a
+                        href={waRep.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-colors shadow-xs"
+                        title={`Enviar resumo do pedido para ${waRep.targetLabel}`}
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        <span>WhatsApp Rep.</span>
+                      </a>
+                      <a
+                        href={waBuyer.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold transition-colors"
+                        title={`Enviar resumo do pedido para ${waBuyer.targetLabel}`}
+                      >
+                        <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>WhatsApp Lojista</span>
+                      </a>
+                    </>
+                  ) : waAuto.url ? (
+                    <a
+                      href={waAuto.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-colors shadow-xs"
+                      title={`Enviar resumo do pedido via WhatsApp (${waAuto.targetLabel})`}
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Enviar WhatsApp</span>
+                    </a>
+                  ) : null}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedOrderDetails(null)}
+                  className="px-4 py-2 bg-zeiq-black hover:bg-zeiq-charcoal text-white rounded-xl text-xs font-bold cursor-pointer ml-auto"
+                >
+                  Fechar
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ======================================================== */}
       {/* MODAL 3: ATUALIZAR RASTREAMENTO DO PEDIDO               */}

@@ -125,6 +125,18 @@ export interface Profile {
   updated_at?: string;
 }
 
+export interface OrderCustomerProfile {
+  id?: string;
+  contact_name?: string | null;
+  store_name?: string | null;
+  phone?: string | null;
+  cnpj_cpf?: string | null;
+  city?: string | null;
+  state?: string | null;
+  address?: string | null;
+  cep?: string | null;
+}
+
 export interface Order {
   id: string;
   order_number: string;
@@ -153,6 +165,9 @@ export interface Order {
   whatsapp_notified_at?: string | null;
   email_notified_at?: string | null;
   whatsapp_share_url?: string | null;
+  customer_profile?: OrderCustomerProfile | null;
+  client_whatsapp_url?: string | null;
+  reseller_whatsapp_url?: string | null;
   created_at?: string;
   updated_at?: string;
 }

@@ -6,6 +6,53 @@ import { OrderStatus } from '@/types';
 
 export const dynamic = 'force-dynamic';
 
+async function attachCustomerProfiles<T extends Record<string, any>>(
+  adminSupabase: any,
+  orders: T[]
+): Promise<T[]> {
+  if (!adminSupabase || !Array.isArray(orders) || orders.length === 0) {
+    return orders || [];
+  }
+
+  const userIds = Array.from(
+    new Set(
+      orders
+        .map((o) => o.customer_id || o.user_id)
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    )
+  );
+
+  if (userIds.length === 0) {
+    return orders.map((o) => ({ ...o, customer_profile: o.customer_profile || null }));
+  }
+
+  const profileMap: Record<string, any> = {};
+  try {
+    const chunkSize = 150;
+    for (let i = 0; i < userIds.length; i += chunkSize) {
+      const chunk = userIds.slice(i, i + chunkSize);
+      const { data: profiles } = await adminSupabase
+        .from('profiles')
+        .select('id, contact_name, store_name, phone, cnpj_cpf, city, state, address, cep')
+        .in('id', chunk);
+
+      (profiles || []).forEach((p: any) => {
+        if (p?.id) profileMap[p.id] = p;
+      });
+    }
+  } catch (err) {
+    console.warn('Aviso ao carregar perfis dos lojistas para pedidos admin:', err);
+  }
+
+  return orders.map((o) => {
+    const custId = o.customer_id || o.user_id;
+    return {
+      ...o,
+      customer_profile: (custId && profileMap[custId]) || o.customer_profile || null,
+    };
+  });
+}
+
 // GET: Lista pedidos para o painel administrativo conforme o cargo do usuário
 export async function GET(request: NextRequest) {
   try {
@@ -74,10 +121,11 @@ export async function GET(request: NextRequest) {
     }
 
     const liveOrders = await enrichOrdersWithLiveResellers(adminSupabase, data || []);
+    const enrichedWithCustomers = await attachCustomerProfiles(adminSupabase, liveOrders);
 
     return NextResponse.json({
       success: true,
-      orders: liveOrders,
+      orders: enrichedWithCustomers,
     });
   } catch (err: any) {
     return NextResponse.json({
@@ -191,10 +239,14 @@ export async function PATCH(request: NextRequest) {
     }
 
     const [enrichedOrder] = await enrichOrdersWithLiveResellers(adminSupabase, data ? [data] : []);
+    const [orderWithCustomer] = await attachCustomerProfiles(
+      adminSupabase,
+      enrichedOrder ? [enrichedOrder] : data ? [data] : []
+    );
 
     return NextResponse.json({
       success: true,
-      order: enrichedOrder || data,
+      order: orderWithCustomer || enrichedOrder || data,
       stockAction,
     });
   } catch (err: any) {
